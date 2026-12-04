@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(pianotuner)
+set(CMAKE_CXX_STANDARD 17)
+add_library(pianotuner SHARED native-lib.cpp)
+find_library(log-lib log)
+target_link_libraries(pianotuner ${log-lib})
