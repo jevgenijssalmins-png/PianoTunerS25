@@ -13,6 +13,7 @@ import android.view.Gravity
 import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.*
+import java.util.Locale
 
 class MainActivity : Activity() {
 
@@ -22,8 +23,8 @@ class MainActivity : Activity() {
     private lateinit var statusView: TextView
 
     @Volatile private var running = false
-    private var audioThread: Thread? = null
     private var recorder: AudioRecord? = null
+    private var audioThread: Thread? = null
 
     private val sampleRate = 44100
     private val frameSize = 8192
@@ -38,12 +39,12 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.rgb(16, 18, 22))
         }
 
-        root.addView(text("PIANO TUNER S25", 22f))
+        root.addView(makeText("PIANO TUNER S25", 22f))
 
-        noteView = text("—", 72f)
-        freqView = text("0.00 Hz", 32f)
-        centsView = text("0.0 cents", 26f)
-        statusView = text("Ожидание микрофона", 16f)
+        noteView = makeText("—", 72f)
+        freqView = makeText("0.00 Hz", 32f)
+        centsView = makeText("0.0 cents", 26f)
+        statusView = makeText("Ожидание микрофона", 16f)
 
         root.addView(noteView)
         root.addView(freqView)
@@ -51,18 +52,18 @@ class MainActivity : Activity() {
         root.addView(statusView)
 
         setContentView(root)
-
         checkMicrophonePermission()
     }
 
-    private fun text(value: String, size: Float) =
-        TextView(this).apply {
+    private fun makeText(value: String, size: Float): TextView {
+        return TextView(this).apply {
             text = value
             textSize = size
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
             setPadding(0, 20, 0, 20)
         }
+    }
 
     private fun checkMicrophonePermission() {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
@@ -86,8 +87,7 @@ class MainActivity : Activity() {
 
         if (requestCode == 100 &&
             grantResults.isNotEmpty() &&
-            grantResults[0] == PackageManager.PERMISSION_GRANTED
-        ) {
+            grantResults[0] == PackageManager.PERMISSION_GRANTED) {
             startAudio()
         } else {
             statusView.text = "Нет доступа к микрофону"
@@ -108,15 +108,13 @@ class MainActivity : Activity() {
             return
         }
 
-        val bufferSize = maxOf(minBuffer, frameSize * 2)
-
         try {
             recorder = AudioRecord(
                 MediaRecorder.AudioSource.MIC,
                 sampleRate,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
-                bufferSize
+                maxOf(minBuffer, frameSize * 2)
             )
 
             if (recorder?.state != AudioRecord.STATE_INITIALIZED) {
@@ -134,18 +132,51 @@ class MainActivity : Activity() {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
 
                 val buffer = ShortArray(frameSize)
+                val history = ArrayDeque<Double>()
+                var lastUpdate = 0L
 
                 while (running) {
                     val count = recorder?.read(buffer, 0, frameSize) ?: -1
 
-                    if (count == frameSize) {
-                        val frequency = detectFrequency(buffer)
+                    if (count != frameSize) continue
 
-                        runOnUiThread {
-                            if (frequency > 0) {
-                                showPitch(frequency)
-                                statusView.text = "Сигнал обнаружен"
-                            } else {
+                    val frequency = detectFrequency(buffer)
+
+                    if (frequency > 0.0) {
+                        val previous = history.toList()
+                        val median = if (previous.isNotEmpty()) {
+                            previous.sorted()[previous.size / 2]
+                        } else {
+                            frequency
+                        }
+
+                        // Отбрасываем резкие ошибочные скачки
+                        if (history.isEmpty() ||
+                            abs(1200.0 * ln(frequency / median) / ln(2.0)) < 100.0) {
+
+                            history.addLast(frequency)
+
+                            if (history.size > 5) {
+                                history.removeFirst()
+                            }
+
+                            val sorted = history.sorted()
+                            val stableFrequency = sorted[sorted.size / 2]
+
+                            val now = System.currentTimeMillis()
+
+                            if (now - lastUpdate >= 100) {
+                                lastUpdate = now
+
+                                runOnUiThread {
+                                    showPitch(stableFrequency)
+                                    statusView.text = "Сигнал обнаружен"
+                                }
+                            }
+                        }
+                    } else {
+                        if (history.isEmpty()) {
+                            runOnUiThread {
                                 statusView.text = "Слушаю звук..."
                             }
                         }
@@ -161,65 +192,122 @@ class MainActivity : Activity() {
         }
     }
 
+    // Определение основной частоты методом YIN
     private fun detectFrequency(data: ShortArray): Double {
         val size = data.size
         val samples = DoubleArray(size)
 
         var mean = 0.0
-        for (v in data) mean += v.toDouble()
+        for (value in data) {
+            mean += value.toDouble()
+        }
         mean /= size
 
         var energy = 0.0
+
         for (i in data.indices) {
             samples[i] = data[i].toDouble() - mean
             energy += samples[i] * samples[i]
         }
 
-        if (energy / size < 10000.0) return 0.0
+        val rms = sqrt(energy / size)
 
-        val minLag = sampleRate / 2000
-        val maxLag = sampleRate / 27
+        if (rms < 100.0) return 0.0
 
-        var bestLag = 0
-        var bestCorrelation = 0.0
+        val minLag = (sampleRate / 4200.0).toInt().coerceAtLeast(2)
+        val maxLag = (sampleRate / 27.5).toInt()
+            .coerceAtMost(size / 2)
 
-        for (lag in minLag..maxLag) {
-            var correlation = 0.0
-            var energy1 = 0.0
-            var energy2 = 0.0
+        val difference = DoubleArray(maxLag + 1)
+        val cmnd = DoubleArray(maxLag + 1)
 
+        var runningSum = 0.0
+
+        for (lag in 1..maxLag) {
+            var sum = 0.0
             var i = 0
-            while (i < size - lag) {
-                val a = samples[i]
-                val b = samples[i + lag]
 
-                correlation += a * b
-                energy1 += a * a
-                energy2 += b * b
-
+            while (i < size - maxLag) {
+                val delta = samples[i] - samples[i + lag]
+                sum += delta * delta
                 i += 2
             }
 
-            val denominator = sqrt(energy1 * energy2)
-            if (denominator <= 0.0) continue
+            difference[lag] = sum
 
-            val normalized = correlation / denominator
-
-            if (normalized > bestCorrelation) {
-                bestCorrelation = normalized
-                bestLag = lag
+            if (lag >= minLag) {
+                runningSum += sum
+                cmnd[lag] = if (runningSum > 0.0) {
+                    sum * (lag - minLag + 1) / runningSum
+                } else {
+                    1.0
+                }
             }
         }
 
-        if (bestLag == 0 || bestCorrelation < 0.65) return 0.0
+        val threshold = 0.18
+        var bestLag = -1
 
-        return sampleRate.toDouble() / bestLag
+        for (lag in minLag until maxLag) {
+            if (cmnd[lag] < threshold) {
+                var selected = lag
+
+                while (selected + 1 < maxLag &&
+                    cmnd[selected + 1] < cmnd[selected]) {
+                    selected++
+                }
+
+                bestLag = selected
+                break
+            }
+        }
+
+        if (bestLag == -1) {
+            var minimum = 1.0
+
+            for (lag in minLag..maxLag) {
+                if (cmnd[lag] < minimum) {
+                    minimum = cmnd[lag]
+                    bestLag = lag
+                }
+            }
+
+            if (minimum > 0.35) return 0.0
+        }
+
+        if (bestLag <= 1 || bestLag >= maxLag) return 0.0
+
+        val left = cmnd[bestLag - 1]
+        val center = cmnd[bestLag]
+        val right = cmnd[bestLag + 1]
+
+        val denominator = left - 2.0 * center + right
+
+        val correction = if (abs(denominator) > 0.000001) {
+            0.5 * (left - right) / denominator
+        } else {
+            0.0
+        }
+
+        val refinedLag = bestLag + correction
+
+        if (refinedLag <= 0.0) return 0.0
+
+        val frequency = sampleRate / refinedLag
+
+        return if (frequency in 27.5..4200.0) frequency else 0.0
     }
 
     private fun showPitch(frequency: Double) {
-        val midi = (69 + 12 * ln(frequency / 440.0) / ln(2.0)).roundToInt()
-        val targetFrequency = 440.0 * 2.0.pow((midi - 69) / 12.0)
-        val cents = 1200.0 * ln(frequency / targetFrequency) / ln(2.0)
+        val midi = (
+            69 + 12 * ln(frequency / 440.0) / ln(2.0)
+        ).roundToInt()
+
+        val targetFrequency =
+            440.0 * 2.0.pow((midi - 69) / 12.0)
+
+        val cents =
+            1200.0 * ln(frequency / targetFrequency) / ln(2.0)
 
         val names = arrayOf(
             "C", "C♯", "D", "D♯", "E", "F",
@@ -230,8 +318,8 @@ class MainActivity : Activity() {
         val octave = Math.floorDiv(midi, 12) - 1
 
         noteView.text = "$noteName$octave"
-        freqView.text = String.format("%.2f Hz", frequency)
-        centsView.text = String.format("%+.1f cents", cents)
+        freqView.text = String.format(Locale.US, "%.2f Hz", frequency)
+        centsView.text = String.format(Locale.US, "%+.1f cents", cents)
     }
 
     override fun onDestroy() {
