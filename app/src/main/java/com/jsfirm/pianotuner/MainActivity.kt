@@ -10,9 +10,11 @@ import android.os.Bundle
 import android.os.Process
 import android.graphics.Color
 import android.view.Gravity
+import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.*
+import java.util.ArrayDeque
 import java.util.Locale
 
 class MainActivity : Activity() {
@@ -21,6 +23,7 @@ class MainActivity : Activity() {
     private lateinit var freqView: TextView
     private lateinit var centsView: TextView
     private lateinit var statusView: TextView
+    private lateinit var calibrationView: TextView
 
     @Volatile private var running = false
     private var recorder: AudioRecord? = null
@@ -29,13 +32,22 @@ class MainActivity : Activity() {
     private val sampleRate = 44100
     private val frameSize = 8192
 
+    private var referenceA4Tenths = 4400
+    private val referenceA4: Double
+        get() = referenceA4Tenths / 10.0
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        referenceA4Tenths = getSharedPreferences(
+            "piano_tuner_settings",
+            MODE_PRIVATE
+        ).getInt("reference_a4_tenths", 4400).coerceIn(4380, 4420)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(32, 48, 32, 32)
+            setPadding(32, 32, 32, 32)
             setBackgroundColor(Color.rgb(16, 18, 22))
         }
 
@@ -44,14 +56,51 @@ class MainActivity : Activity() {
         noteView = makeText("—", 72f)
         freqView = makeText("0.00 Hz", 32f)
         centsView = makeText("0.0 cents", 26f)
+        calibrationView = makeText("", 20f)
         statusView = makeText("Ожидание микрофона", 16f)
 
         root.addView(noteView)
         root.addView(freqView)
         root.addView(centsView)
+        root.addView(calibrationView)
+
+        val controls = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+
+        val minusButton = Button(this).apply {
+            text = "−"
+            textSize = 24f
+            setOnClickListener {
+                adjustReference(-1)
+            }
+        }
+
+        val plusButton = Button(this).apply {
+            text = "+"
+            textSize = 24f
+            setOnClickListener {
+                adjustReference(1)
+            }
+        }
+
+        controls.addView(
+            minusButton,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+
+        controls.addView(
+            plusButton,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+
+        root.addView(controls)
         root.addView(statusView)
 
         setContentView(root)
+
+        updateCalibrationDisplay()
         checkMicrophonePermission()
     }
 
@@ -61,8 +110,30 @@ class MainActivity : Activity() {
             textSize = size
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            setPadding(0, 20, 0, 20)
+            setPadding(0, 16, 0, 16)
         }
+    }
+
+    private fun updateCalibrationDisplay() {
+        calibrationView.text = String.format(
+            Locale.US,
+            "Эталон A4: %.1f Hz",
+            referenceA4
+        )
+    }
+
+    private fun adjustReference(direction: Int) {
+        referenceA4Tenths = (referenceA4Tenths + direction)
+            .coerceIn(4380, 4420)
+
+        getSharedPreferences(
+            "piano_tuner_settings",
+            MODE_PRIVATE
+        ).edit()
+            .putInt("reference_a4_tenths", referenceA4Tenths)
+            .apply()
+
+        updateCalibrationDisplay()
     }
 
     private fun checkMicrophonePermission() {
@@ -144,13 +215,13 @@ class MainActivity : Activity() {
 
                     if (frequency > 0.0) {
                         val previous = history.toList()
+
                         val median = if (previous.isNotEmpty()) {
                             previous.sorted()[previous.size / 2]
                         } else {
                             frequency
                         }
 
-                        // Отбрасываем резкие ошибочные скачки
                         if (history.isEmpty() ||
                             abs(1200.0 * ln(frequency / median) / ln(2.0)) < 100.0) {
 
@@ -174,11 +245,9 @@ class MainActivity : Activity() {
                                 }
                             }
                         }
-                    } else {
-                        if (history.isEmpty()) {
-                            runOnUiThread {
-                                statusView.text = "Слушаю звук..."
-                            }
+                    } else if (history.isEmpty()) {
+                        runOnUiThread {
+                            statusView.text = "Слушаю звук..."
                         }
                     }
                 }
@@ -192,15 +261,16 @@ class MainActivity : Activity() {
         }
     }
 
-    // Определение основной частоты методом YIN
     private fun detectFrequency(data: ShortArray): Double {
         val size = data.size
         val samples = DoubleArray(size)
 
         var mean = 0.0
+
         for (value in data) {
             mean += value.toDouble()
         }
+
         mean /= size
 
         var energy = 0.0
@@ -215,12 +285,9 @@ class MainActivity : Activity() {
         if (rms < 100.0) return 0.0
 
         val minLag = (sampleRate / 4200.0).toInt().coerceAtLeast(2)
-        val maxLag = (sampleRate / 27.5).toInt()
-            .coerceAtMost(size / 2)
+        val maxLag = (sampleRate / 27.5).toInt().coerceAtMost(size / 2)
 
-        val difference = DoubleArray(maxLag + 1)
         val cmnd = DoubleArray(maxLag + 1)
-
         var runningSum = 0.0
 
         for (lag in 1..maxLag) {
@@ -232,8 +299,6 @@ class MainActivity : Activity() {
                 sum += delta * delta
                 i += 2
             }
-
-            difference[lag] = sum
 
             if (lag >= minLag) {
                 runningSum += sum
@@ -300,11 +365,11 @@ class MainActivity : Activity() {
 
     private fun showPitch(frequency: Double) {
         val midi = (
-            69 + 12 * ln(frequency / 440.0) / ln(2.0)
+            69 + 12 * ln(frequency / referenceA4) / ln(2.0)
         ).roundToInt()
 
         val targetFrequency =
-            440.0 * 2.0.pow((midi - 69) / 12.0)
+            referenceA4 * 2.0.pow((midi - 69) / 12.0)
 
         val cents =
             1200.0 * ln(frequency / targetFrequency) / ln(2.0)
