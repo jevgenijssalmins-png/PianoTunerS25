@@ -28,10 +28,12 @@ class MainActivity : Activity() {
     private lateinit var freqView: TextView
     private lateinit var centsView: TextView
     private lateinit var meterView: TuningMeterView
+    private lateinit var analysisView: TextView
     private lateinit var statusView: TextView
     private lateinit var calibrationView: TextView
 
     @Volatile private var running = false
+    @Volatile private var showHarmonics = false
     private var recorder: AudioRecord? = null
     private var audioThread: Thread? = null
 
@@ -64,6 +66,10 @@ class MainActivity : Activity() {
         centsView = makeText("0.0 cents", 26f)
         calibrationView = makeText("", 20f)
         statusView = makeText("Ожидание микрофона", 16f)
+        analysisView = makeText("Сыграйте ноту для анализа обертонов", 14f).apply {
+            visibility = View.GONE
+            setLineSpacing(2f, 1f)
+        }
 
         root.addView(noteView)
         root.addView(freqView)
@@ -112,6 +118,18 @@ class MainActivity : Activity() {
         )
 
         root.addView(controls)
+
+        val analysisButton = Button(this).apply {
+            text = "ПОКАЗАТЬ ОБЕРТОНЫ"
+            setOnClickListener {
+                showHarmonics = !showHarmonics
+                text = if (showHarmonics) "СКРЫТЬ ОБЕРТОНЫ" else "ПОКАЗАТЬ ОБЕРТОНЫ"
+                analysisView.visibility = if (showHarmonics) View.VISIBLE else View.GONE
+                if (showHarmonics) analysisView.text = "Анализирую звук..."
+            }
+        }
+        root.addView(analysisButton)
+        root.addView(analysisView)
         root.addView(statusView)
 
         setContentView(root)
@@ -224,6 +242,7 @@ class MainActivity : Activity() {
                 var lastStatusUpdate = 0L
                 var lastSignalAt = SystemClock.elapsedRealtime()
                 var hasDisplayedPitch = false
+                var lastAnalysisUpdate = 0L
 
                 while (running) {
                     var samplesRead = 0
@@ -274,6 +293,16 @@ class MainActivity : Activity() {
                         }
                         lastSignalAt = now
 
+                        if (showHarmonics && now - lastAnalysisUpdate >= 500) {
+                            lastAnalysisUpdate = now
+                            val sortedHistory = history.sorted()
+                            val smoothedFrequency = sortedHistory[sortedHistory.size / 2]
+                            val analysis = analyzePartials(buffer, smoothedFrequency)
+                            runOnUiThread {
+                                if (showHarmonics) analysisView.text = analysis
+                            }
+                        }
+
                         // Require a second matching frame after a pitch jump to
                         // reject one-frame glitches while still following new notes.
                         if (!hasDisplayedPitch || history.size >= 2) {
@@ -300,6 +329,7 @@ class MainActivity : Activity() {
                             freqView.text = "0.00 Hz"
                             centsView.text = "0.0 cents"
                             meterView.clear()
+                            if (showHarmonics) analysisView.text = "Обертоны: нет сигнала"
                             statusView.text = "Слушаю звук..."
                         }
                     } else if (!hasDisplayedPitch && now - lastStatusUpdate >= 500) {
@@ -419,6 +449,145 @@ class MainActivity : Activity() {
         val frequency = sampleRate / refinedLag
 
         return if (frequency in 27.5..4200.0) frequency else 0.0
+    }
+
+    private data class PartialMeasurement(
+        val number: Int,
+        val frequency: Double,
+        val magnitude: Double
+    )
+
+    private fun analyzePartials(data: ShortArray, fundamental: Double): String {
+        val size = data.size
+        val mean = data.sumOf { it.toDouble() } / size
+        val real = DoubleArray(size)
+        val imaginary = DoubleArray(size)
+
+        for (index in data.indices) {
+            val hann = 0.5 - 0.5 * cos(2.0 * Math.PI * index / (size - 1))
+            real[index] = (data[index] - mean) * hann
+        }
+        fft(real, imaginary)
+
+        val binWidth = sampleRate.toDouble() / size
+        val partials = mutableListOf<PartialMeasurement>()
+        val strongestMagnitude = run {
+            var maximum = 0.0
+            for (bin in 2 until size / 2) {
+                maximum = maxOf(maximum, hypot(real[bin], imaginary[bin]))
+            }
+            maximum
+        }
+
+        for (number in 1..6) {
+            val target = fundamental * number
+            if (target >= sampleRate * 0.48) break
+
+            val centerBin = (target / binWidth).roundToInt().coerceIn(2, size / 2 - 2)
+            val radius = maxOf(2, (centerBin * 0.08).roundToInt())
+            val firstBin = maxOf(2, centerBin - radius)
+            val lastBin = minOf(size / 2 - 2, centerBin + radius)
+            var peakBin = firstBin
+            var peakMagnitude = 0.0
+
+            for (bin in firstBin..lastBin) {
+                val magnitude = hypot(real[bin], imaginary[bin])
+                if (magnitude > peakMagnitude) {
+                    peakMagnitude = magnitude
+                    peakBin = bin
+                }
+            }
+
+            if (peakMagnitude < strongestMagnitude * 0.002) continue
+
+            val left = ln(hypot(real[peakBin - 1], imaginary[peakBin - 1]) + 1e-12)
+            val center = ln(peakMagnitude + 1e-12)
+            val right = ln(hypot(real[peakBin + 1], imaginary[peakBin + 1]) + 1e-12)
+            val denominator = left - 2.0 * center + right
+            val offset = if (abs(denominator) > 1e-12) {
+                (0.5 * (left - right) / denominator).coerceIn(-0.5, 0.5)
+            } else {
+                0.0
+            }
+            partials.add(
+                PartialMeasurement(number, (peakBin + offset) * binWidth, peakMagnitude)
+            )
+        }
+
+        if (partials.isEmpty()) return "Не удалось выделить обертоны"
+
+        val baseFrequency = partials.firstOrNull { it.number == 1 }?.frequency ?: fundamental
+        val bValues = partials.asSequence()
+            .filter { it.number >= 2 }
+            .mapNotNull { partial ->
+                val harmonic = partial.number.toDouble()
+                val ratioSquared = (partial.frequency / (harmonic * baseFrequency)).pow(2)
+                val divisor = harmonic * harmonic - ratioSquared
+                if (abs(divisor) < 1e-12) return@mapNotNull null
+                val value = (ratioSquared - 1.0) / divisor
+                value.takeIf { it.isFinite() && it in 0.0..0.02 }
+            }
+            .sorted()
+            .toList()
+
+        val bText = if (bValues.size >= 2) {
+            val b = bValues[bValues.size / 2]
+            String.format(Locale.US, "B ≈ %.5f", b)
+        } else {
+            "B: недостаточно чистого сигнала"
+        }
+        val partialText = partials.joinToString("   ") {
+            String.format(Locale.US, "P%d %.1f Hz", it.number, it.frequency)
+        }
+        return "Обертоны: $partialText\nОценка негармоничности: $bText"
+    }
+
+    private fun fft(real: DoubleArray, imaginary: DoubleArray) {
+        val size = real.size
+        var reversed = 0
+
+        for (index in 1 until size) {
+            var bit = size shr 1
+            while ((reversed and bit) != 0) {
+                reversed = reversed xor bit
+                bit = bit shr 1
+            }
+            reversed = reversed xor bit
+            if (index < reversed) {
+                val realValue = real[index]
+                real[index] = real[reversed]
+                real[reversed] = realValue
+                val imaginaryValue = imaginary[index]
+                imaginary[index] = imaginary[reversed]
+                imaginary[reversed] = imaginaryValue
+            }
+        }
+
+        var blockSize = 2
+        while (blockSize <= size) {
+            val angle = -2.0 * Math.PI / blockSize
+            val stepReal = cos(angle)
+            val stepImaginary = sin(angle)
+            for (start in 0 until size step blockSize) {
+                var weightReal = 1.0
+                var weightImaginary = 0.0
+                for (offset in 0 until blockSize / 2) {
+                    val even = start + offset
+                    val odd = even + blockSize / 2
+                    val oddReal = real[odd] * weightReal - imaginary[odd] * weightImaginary
+                    val oddImaginary = real[odd] * weightImaginary + imaginary[odd] * weightReal
+                    real[odd] = real[even] - oddReal
+                    imaginary[odd] = imaginary[even] - oddImaginary
+                    real[even] += oddReal
+                    imaginary[even] += oddImaginary
+
+                    val nextWeightReal = weightReal * stepReal - weightImaginary * stepImaginary
+                    weightImaginary = weightReal * stepImaginary + weightImaginary * stepReal
+                    weightReal = nextWeightReal
+                }
+            }
+            blockSize = blockSize shl 1
+        }
     }
 
     private fun showPitch(frequency: Double) {
