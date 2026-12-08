@@ -110,11 +110,6 @@ class MainActivity : Activity() {
             }
         }
 
-        controls.addView(
-            minusButton,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        )
-
         val resetButton = Button(this).apply {
             text = "440 Hz"
             setOnClickListener {
