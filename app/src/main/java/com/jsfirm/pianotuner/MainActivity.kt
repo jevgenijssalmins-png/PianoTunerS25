@@ -8,6 +8,7 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Bundle
 import android.os.Process
+import android.os.SystemClock
 import android.graphics.Color
 import android.view.Gravity
 import android.widget.Button
@@ -205,39 +206,68 @@ class MainActivity : Activity() {
                 val buffer = ShortArray(frameSize)
                 val history = ArrayDeque<Double>()
                 var lastUpdate = 0L
+                var lastStatusUpdate = 0L
+                var lastSignalAt = SystemClock.elapsedRealtime()
+                var hasDisplayedPitch = false
 
                 while (running) {
-                    val count = recorder?.read(buffer, 0, frameSize) ?: -1
+                    var samplesRead = 0
+                    while (running && samplesRead < frameSize) {
+                        val count = recorder?.read(
+                            buffer,
+                            samplesRead,
+                            frameSize - samplesRead
+                        ) ?: -1
 
-                    if (count != frameSize) continue
-
-                    val frequency = detectFrequency(buffer)
-
-                    if (frequency > 0.0) {
-                        val previous = history.toList()
-
-                        val median = if (previous.isNotEmpty()) {
-                            previous.sorted()[previous.size / 2]
-                        } else {
-                            frequency
+                        if (count < 0) {
+                            running = false
+                            runOnUiThread {
+                                statusView.text = "Ошибка чтения микрофона ($count)"
+                            }
+                            break
                         }
 
-                        if (history.isEmpty() ||
-                            abs(1200.0 * ln(frequency / median) / ln(2.0)) < 100.0) {
+                        if (count == 0) {
+                            Thread.yield()
+                            continue
+                        }
 
-                            history.addLast(frequency)
+                        samplesRead += count
+                    }
 
-                            if (history.size > 5) {
-                                history.removeFirst()
+                    if (!running) break
+
+                    val frequency = detectFrequency(buffer)
+                    val now = SystemClock.elapsedRealtime()
+
+                    if (frequency > 0.0) {
+                        if (history.isNotEmpty()) {
+                            val median = history.sorted()[history.size / 2]
+                            val deviationCents =
+                                abs(1200.0 * ln(frequency / median) / ln(2.0))
+
+                            // A new piano key may differ by far more than 100 cents.
+                            // Start a fresh track instead of rejecting it forever.
+                            if (deviationCents >= 100.0) {
+                                history.clear()
                             }
+                        }
 
+                        history.addLast(frequency)
+                        if (history.size > 5) {
+                            history.removeFirst()
+                        }
+                        lastSignalAt = now
+
+                        // Require a second matching frame after a pitch jump to
+                        // reject one-frame glitches while still following new notes.
+                        if (!hasDisplayedPitch || history.size >= 2) {
                             val sorted = history.sorted()
                             val stableFrequency = sorted[sorted.size / 2]
 
-                            val now = System.currentTimeMillis()
-
-                            if (now - lastUpdate >= 100) {
+                            if (!hasDisplayedPitch || now - lastUpdate >= 100) {
                                 lastUpdate = now
+                                hasDisplayedPitch = true
 
                                 runOnUiThread {
                                     showPitch(stableFrequency)
@@ -245,7 +275,19 @@ class MainActivity : Activity() {
                                 }
                             }
                         }
-                    } else if (history.isEmpty()) {
+                    } else if (hasDisplayedPitch && now - lastSignalAt >= 400) {
+                        history.clear()
+                        hasDisplayedPitch = false
+                        lastUpdate = now
+
+                        runOnUiThread {
+                            noteView.text = "—"
+                            freqView.text = "0.00 Hz"
+                            centsView.text = "0.0 cents"
+                            statusView.text = "Слушаю звук..."
+                        }
+                    } else if (!hasDisplayedPitch && now - lastStatusUpdate >= 500) {
+                        lastStatusUpdate = now
                         runOnUiThread {
                             statusView.text = "Слушаю звук..."
                         }
