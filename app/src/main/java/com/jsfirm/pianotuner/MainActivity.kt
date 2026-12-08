@@ -9,8 +9,12 @@ import android.media.MediaRecorder
 import android.os.Bundle
 import android.os.Process
 import android.os.SystemClock
+import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.view.Gravity
+import android.view.View
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -23,6 +27,7 @@ class MainActivity : Activity() {
     private lateinit var noteView: TextView
     private lateinit var freqView: TextView
     private lateinit var centsView: TextView
+    private lateinit var meterView: TuningMeterView
     private lateinit var statusView: TextView
     private lateinit var calibrationView: TextView
 
@@ -63,6 +68,16 @@ class MainActivity : Activity() {
         root.addView(noteView)
         root.addView(freqView)
         root.addView(centsView)
+        meterView = TuningMeterView(this)
+        val meterHeight = (64 * resources.displayMetrics.density).toInt()
+        root.addView(
+            meterView,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                meterHeight
+            )
+        )
+        root.addView(makeText("−50¢       −25¢       0       +25¢       +50¢", 14f))
         root.addView(calibrationView)
 
         val controls = LinearLayout(this).apply {
@@ -284,6 +299,7 @@ class MainActivity : Activity() {
                             noteView.text = "—"
                             freqView.text = "0.00 Hz"
                             centsView.text = "0.0 cents"
+                            meterView.clear()
                             statusView.text = "Слушаю звук..."
                         }
                     } else if (!hasDisplayedPitch && now - lastStatusUpdate >= 500) {
@@ -427,6 +443,7 @@ class MainActivity : Activity() {
         noteView.text = "$noteName$octave"
         freqView.text = String.format(Locale.US, "%.2f Hz", frequency)
         centsView.text = String.format(Locale.US, "%+.1f cents", cents)
+        meterView.setCents(cents)
     }
 
     override fun onDestroy() {
@@ -443,4 +460,82 @@ class MainActivity : Activity() {
 
         super.onDestroy()
     }
+}
+
+
+private class TuningMeterView(context: Context) : View(context) {
+    private var cents = 0.0
+    private var hasSignal = false
+
+    private val scalePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dp(2f)
+    }
+    private val markerPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    fun setCents(value: Double) {
+        cents = value.coerceIn(-50.0, 50.0)
+        hasSignal = true
+        invalidate()
+    }
+
+    fun clear() {
+        hasSignal = false
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+
+        val centerX = width / 2f
+        val halfWidth = (width / 2f - dp(24f)).coerceAtLeast(dp(20f))
+        val lineY = height * 0.55f
+        scalePaint.strokeWidth = dp(8f)
+
+        fun xAt(value: Double): Float =
+            centerX + (value / 50.0 * halfWidth).toFloat()
+
+        fun segment(from: Double, to: Double, color: Int) {
+            scalePaint.color = color
+            canvas.drawLine(xAt(from), lineY, xAt(to), lineY, scalePaint)
+        }
+
+        segment(-50.0, -15.0, Color.rgb(220, 70, 70))
+        segment(-15.0, -5.0, Color.rgb(245, 180, 55))
+        segment(-5.0, 5.0, Color.rgb(65, 190, 110))
+        segment(5.0, 15.0, Color.rgb(245, 180, 55))
+        segment(15.0, 50.0, Color.rgb(220, 70, 70))
+
+        for (tick in listOf(-50.0, -25.0, 0.0, 25.0, 50.0)) {
+            val major = tick == 0.0
+            val tickLength = dp(if (major) 16f else 10f)
+            tickPaint.color = Color.WHITE
+            canvas.drawLine(
+                xAt(tick),
+                lineY - tickLength,
+                xAt(tick),
+                lineY + tickLength,
+                tickPaint
+            )
+        }
+
+        markerPaint.color = if (!hasSignal) {
+            Color.LTGRAY
+        } else {
+            when {
+                abs(cents) <= 5.0 -> Color.rgb(90, 255, 150)
+                abs(cents) <= 15.0 -> Color.rgb(255, 205, 80)
+                else -> Color.rgb(255, 100, 100)
+            }
+        }
+        val markerX = if (hasSignal) xAt(cents) else centerX
+        canvas.drawCircle(markerX, lineY, dp(10f), markerPaint)
+    }
+
+    private fun dp(value: Float): Float =
+        value * resources.displayMetrics.density
 }
