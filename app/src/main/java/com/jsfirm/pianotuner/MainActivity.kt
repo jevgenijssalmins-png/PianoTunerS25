@@ -53,7 +53,7 @@ class MainActivity : Activity() {
         referenceA4Tenths = getSharedPreferences(
             "piano_tuner_settings",
             MODE_PRIVATE
-        ).getInt("reference_a4_tenths", 4400).coerceIn(4380, 4420)
+        ).getInt("reference_a4_tenths", 4400).coerceIn(4300, 4500)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -115,6 +115,28 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         )
 
+        val resetButton = Button(this).apply {
+            text = "440 Hz"
+            setOnClickListener {
+                referenceA4Tenths = 4400
+                getSharedPreferences(
+                    "piano_tuner_settings",
+                    MODE_PRIVATE
+                ).edit()
+                    .putInt("reference_a4_tenths", referenceA4Tenths)
+                    .apply()
+                updateCalibrationDisplay()
+            }
+        }
+
+        controls.addView(
+            minusButton,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        controls.addView(
+            resetButton,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
         controls.addView(
             plusButton,
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -161,7 +183,7 @@ class MainActivity : Activity() {
 
     private fun adjustReference(direction: Int) {
         referenceA4Tenths = (referenceA4Tenths + direction)
-            .coerceIn(4380, 4420)
+            .coerceIn(4300, 4500)
 
         getSharedPreferences(
             "piano_tuner_settings",
